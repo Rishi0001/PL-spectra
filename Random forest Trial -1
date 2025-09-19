@@ -1,0 +1,273 @@
+import numpy as np
+from scipy.integrate import simps
+from scipy.signal import find_peaks
+
+def extract_pl_features(wavelength, intensity):
+    """
+    Analyzes PL spectra data to extract key features.
+
+    Args:
+        wavelength (np.array): Array of wavelength values.
+        intensity (np.array): Array of corresponding PL intensity values.
+
+    Returns:
+        dict: A dictionary containing the extracted features:
+              'peak_position': Wavelength of the highest PL peak (in nm).
+              'peak_intensity': Intensity of the highest PL peak (arbitrary units).
+              'fwhm': Full Width at Half Maximum of the main peak (in nm).
+              'auc': Area Under the Curve of the entire spectrum.
+    """
+    if not isinstance(wavelength, np.ndarray):
+        wavelength = np.array(wavelength)
+    if not isinstance(intensity, np.ndarray):
+        intensity = np.array(intensity)
+
+    # 1. Find Peak Position and Intensity
+    peak_index = np.argmax(intensity)
+    peak_intensity = intensity[peak_index]
+    peak_position = wavelength[peak_index]
+
+    # 2. Calculate Full Width at Half Maximum (FWHM)
+    half_max_intensity = peak_intensity / 2.0
+    
+    # Find where the intensity crosses the half-maximum value
+    left_indices = np.where(intensity[:peak_index] < half_max_intensity)[0]
+    right_indices = np.where(intensity[peak_index:] < half_max_intensity)[0]
+
+    fwhm = 0.0
+    if len(left_indices) > 0 and len(right_indices) > 0:
+        # Find the point just before the peak that's below half-max
+        left_idx = left_indices[-1]
+        # Find the point just after the peak that's below half-max
+        right_idx = right_indices[0] + peak_index
+
+        # We can interpolate for better accuracy, but for simplicity, we'll use the closest points.
+        left_wavelength = wavelength[left_idx]
+        right_wavelength = wavelength[right_idx]
+        fwhm = right_wavelength - left_wavelength
+    else:
+        # If the peak is at the edge, FWHM can't be calculated reliably
+        print("Warning: Could not reliably calculate FWHM for a peak near the spectrum edge.")
+
+    # 3. Calculate Area Under the Curve (AUC)
+    # Using Simpson's rule for a smooth integration
+    auc = simps(intensity, wavelength)
+
+    return {
+        'peak_position': peak_position,
+        'peak_intensity': peak_intensity,
+        'fwhm': fwhm,
+        'auc': auc
+    }
+
+def get_comparison_context_and_weights(fab_params1, fab_params2):
+    """
+    Determines the context of the comparison based on fabrication parameters
+    and returns the appropriate weights for scoring.
+
+    *** THIS IS THE MOST IMPORTANT FUNCTION FOR YOU TO EDIT ***
+    You must define the rules and weights based on your expert knowledge.
+
+    Args:
+        fab_params1 (dict): Fabrication parameters for the first film.
+        fab_params2 (dict): Fabrication parameters for the second film.
+
+    Returns:
+        tuple: A string describing the comparison reason, and a dictionary of weights.
+    """
+    reason = "General Comparison"
+    weights = {
+        'peak_position': 1.0, # Lower is often better (closer to ideal bandgap)
+        'peak_intensity': 1.0, # Higher is better
+        'fwhm': 1.0,           # Lower is better (more uniform)
+        'auc': 1.0             # Higher is better
+    }
+
+    # === RULE DEFINITION SECTION ===
+    # Add your expert rules here. The first rule that matches will be used.
+
+    # Rule 1: Different perovskite compositions
+    if fab_params1['perovskite_composition'] != fab_params2['perovskite_composition']:
+        reason = "Comparing different perovskite compositions"
+        # When composition changes, the peak position is expected to change.
+        # So, we might care more about efficiency (intensity, AUC) and uniformity (FWHM).
+        weights = {
+            'peak_position': 0.2,  # Less important as it's expected to be different
+            'peak_intensity': 2.0, # Very important
+            'fwhm': 1.5,           # High uniformity is key for a new material
+            'auc': 2.0             # Overall efficiency is very important
+        }
+
+    # Rule 2: Same material, different spin coating speed
+    elif fab_params1['spin_coating_speed'] != fab_params2['spin_coating_speed']:
+        reason = f"Comparing effect of spin coating speed ({fab_params1['spin_coating_speed']} vs {fab_params2['spin_coating_speed']} rpm)"
+        # Speed affects film thickness and quality. We expect high intensity and low FWHM for the better film.
+        weights = {
+            'peak_position': 1.0,  # Should ideally stay the same
+            'peak_intensity': 1.8, # Higher intensity indicates better quality
+            'fwhm': 1.8,           # Lower FWHM indicates better uniformity
+            'auc': 1.2
+        }
+
+    # Rule 3: Same material, different annealing temperature
+    elif fab_params1['temperature'] != fab_params2['temperature']:
+        reason = f"Comparing effect of annealing temperature ({fab_params1['temperature']}C vs {fab_params2['temperature']}C)"
+        # Temperature is critical for crystal growth.
+        weights = {
+            'peak_position': 1.2,
+            'peak_intensity': 2.5, # Intensity is highly sensitive to annealing
+            'fwhm': 2.5,           # FWHM is a strong indicator of crystallinity
+            'auc': 1.5
+        }
+
+    # ADD MORE 'elif' CONDITIONS FOR OTHER PARAMETERS LIKE HUMIDITY, TIME, ETC.
+
+    return reason, weights
+
+
+def calculate_quality_score(features, weights):
+    """
+    Calculates a quality score based on extracted features and context-specific weights.
+    
+    Note: For some features, a lower value is better (e.g., FWHM).
+    We handle this by taking the inverse (1/value) so that it contributes positively
+    to the score. A small epsilon is added to avoid division by zero.
+    
+    Args:
+        features (dict): A dictionary of extracted PL features.
+        weights (dict): A dictionary of weights for those features.
+
+    Returns:
+        float: The calculated quality score.
+    """
+    epsilon = 1e-9 # To prevent division by zero
+
+    # Higher is better for these
+    score_intensity = features['peak_intensity'] * weights['peak_intensity']
+    score_auc = features['auc'] * weights['auc']
+
+    # Lower is better for these - we use the inverse
+    score_fwhm = (1.0 / (features['fwhm'] + epsilon)) * weights['fwhm']
+    
+    # For peak position, it depends. Let's assume for this example that a specific
+    # value is ideal (e.g., 780nm). The closer, the better.
+    ideal_peak_position = 780 # nm - YOU CAN CHANGE THIS
+    distance_from_ideal = abs(features['peak_position'] - ideal_peak_position)
+    score_peak_position = (1.0 / (distance_from_ideal + epsilon)) * weights['peak_position']
+
+    total_score = score_intensity + score_auc + score_fwhm + score_peak_position
+    return total_score
+
+def compare_films(film1_data, film2_data):
+    """
+    Main function to compare two films. It orchestrates the entire process.
+    """
+    print("="*50)
+    print("Starting Perovskite Film Comparison Analysis")
+    print("="*50)
+    
+    # --- Step 1: Extract PL Features for both films ---
+    print("\n[1] Extracting PL Features...")
+    features1 = extract_pl_features(film1_data['pl_wavelength'], film1_data['pl_intensity'])
+    features2 = extract_pl_features(film2_data['pl_wavelength'], film2_data['pl_intensity'])
+    
+    print("\n--- Film 1 Features ---")
+    for key, val in features1.items():
+        print(f"{key.replace('_', ' ').title()}: {val:.2f}")
+        
+    print("\n--- Film 2 Features ---")
+    for key, val in features2.items():
+        print(f"{key.replace('_', ' ').title()}: {val:.2f}")
+
+    # --- Step 2: Get Comparison Context and Weights ---
+    print("\n[2] Determining Comparison Context...")
+    reason, weights = get_comparison_context_and_weights(film1_data['fabrication'], film2_data['fabrication'])
+    print(f"Comparison Context: {reason}")
+    print("\n--- Applying Weights ---")
+    for key, val in weights.items():
+        print(f"Weight for {key.replace('_', ' ').title()}: {val:.2f}")
+        
+    # --- Step 3: Calculate Scores ---
+    print("\n[3] Calculating Quality Scores...")
+    score1 = calculate_quality_score(features1, weights)
+    score2 = calculate_quality_score(features2, weights)
+    print(f"Calculated Score for Film 1: {score1:.2f}")
+    print(f"Calculated Score for Film 2: {score2:.2f}")
+    
+    # --- Step 4: Final Verdict ---
+    print("\n[4] Final Verdict...")
+    if score1 > score2:
+        winner = "Film 1"
+        percentage = ((score1 - score2) / score2) * 100
+    elif score2 > score1:
+        winner = "Film 2"
+        percentage = ((score2 - score1) / score1) * 100
+    else:
+        winner = "Neither (scores are equal)"
+        percentage = 0
+
+    if winner != "Neither (scores are equal)":
+        print(f"CONCLUSION: Based on the rules for '{reason}', {winner} is predicted to be the better film by {percentage:.1f}%.")
+    else:
+        print("CONCLUSION: The films have identical scores based on the current rules.")
+    print("="*50)
+
+
+# ==============================================================================
+# ======================== START OF USER INPUT SECTION =========================
+# ==============================================================================
+
+if __name__ == "__main__":
+    # --- DEFINE YOUR FILM DATA HERE ---
+    # You need to replace this example data with your actual data.
+
+    # Example Film 1: A standard film
+    film1_data = {
+        "fabrication": {
+            "perovskite_composition": "MAPbI3",
+            "temperature": 100,
+            "annealing_time": 10, # minutes
+            "humidity": 40, # percent
+            "spin_coating_speed": 4000 # rpm
+            # Add other params as needed
+        },
+        "pl_wavelength": np.linspace(700, 900, 500), # Example wavelength data from 700nm to 900nm
+        "pl_intensity": 5000 * np.exp(-((np.linspace(700, 900, 500) - 785)**2) / (2 * 15**2)) # A nice Gaussian peak
+    }
+    # Add some noise to make it realistic
+    film1_data['pl_intensity'] += np.random.normal(0, 100, 500)
+
+
+    # Example Film 2: A film annealed at a higher temperature, which might be better
+    film2_data = {
+        "fabrication": {
+            "perovskite_composition": "MAPbI3",
+            "temperature": 120, # The only difference
+            "annealing_time": 10,
+            "humidity": 40,
+            "spin_coating_speed": 4000
+        },
+        "pl_wavelength": np.linspace(700, 900, 500),
+        # This peak is more intense and narrower (lower FWHM), suggesting better quality
+        "pl_intensity": 7500 * np.exp(-((np.linspace(700, 900, 500) - 783)**2) / (2 * 12**2))
+    }
+    film2_data['pl_intensity'] += np.random.normal(0, 100, 500)
+
+    # --- RUN THE COMPARISON ---
+    compare_films(film1_data, film2_data)
+
+    # --- ANOTHER EXAMPLE: COMPARING DIFFERENT MATERIALS ---
+    film3_data = {
+        "fabrication": {
+            "perovskite_composition": "FAPbI3", # Different material
+            "temperature": 100,
+            "annealing_time": 10,
+            "humidity": 40,
+            "spin_coating_speed": 4000
+        },
+        "pl_wavelength": np.linspace(700, 900, 500),
+        # FAPbI3 has a different bandgap, so peak position is different
+        "pl_intensity": 6000 * np.exp(-((np.linspace(700, 900, 500) - 810)**2) / (2 * 18**2))
+    }
+
+    # compare_films(film1_data, film3_data)
